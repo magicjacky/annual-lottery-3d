@@ -4,7 +4,7 @@ Annual Lottery 3D Stage Builder & Customizer (Pure Python stdlib, zero pip depen
 
 Subcommands:
   doctor     Check Python runtime and bundled offline 3D lottery engine integrity.
-  inspect    Inspect an .xlsx or .csv roster file (counts, departments, column mapping, issues).
+  inspect    Inspect a roster file (.xlsx/.csv/.tsv/.docx/.pdf/.txt/.md) for counts, departments, and issues.
   build      Generate a standalone offline 3D lottery stage folder from a roster + custom config.
   customize  Update title, 3D hero text, theme, prizes, or roster in place on an existing stage folder.
   verify     Verify an output stage folder for offline integrity and zero external links.
@@ -20,9 +20,11 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
@@ -142,17 +144,17 @@ def _read_xlsx_rows(path: Path) -> list[list[str]]:
         return rows
 
 
-def _read_csv_rows(path: Path) -> list[list[str]]:
-    raw = path.read_bytes()
-    text = None
+def _decode_bytes(raw: bytes) -> str:
     for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16", "latin1"):
         try:
-            text = raw.decode(enc)
-            break
+            return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    if text is None:
-        raise ValueError("无法识别 CSV 文件编码，请另存为 UTF-8 CSV 或 .xlsx")
+    raise ValueError("无法识别文本编码，请另存为 UTF-8 编码或 .xlsx")
+
+
+def _read_csv_rows(path: Path) -> list[list[str]]:
+    text = _decode_bytes(path.read_bytes())
     sample = text[:2048]
     delimiter = ","
     if sample.count("\t") > sample.count(","):
@@ -161,6 +163,567 @@ def _read_csv_rows(path: Path) -> list[list[str]]:
         delimiter = ";"
     reader = csv.reader(io.StringIO(text), delimiter=delimiter)
     return [[cell.strip() for cell in row] for row in reader if any(cell.strip() for cell in row)]
+
+
+_DEPT_HINT_RE = re.compile(
+    r"(?:部|组|室|中心|团队|学院|班级|班|门店|分店|大区|片区|事业群|事业部|处|科|线|厂|所|院|店)$"
+)
+_EMP_ID_RE = re.compile(r"^(?:[A-Za-z]{1,6}[-_]?\d{2,10}|\d{4,12})$")
+_TENURE_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:年|个月|月|yrs?|years?)$", re.I)
+_SECTION_DEPT_RE = re.compile(
+    r"^(?:[#]{1,4}\s*|[【\[（(]|[一二三四五六七八九十]+[、.．]\s*|(?:第?[0-9]+[、.．]\s*))?"
+    r"([^:：,，、\t|]{2,18}(?:部|组|室|中心|团队|学院|班级|班|门店|分店|大区|事业群|事业部|处|科|研发|产品|设计|市场|销售|运营|财务|人事|行政|客服|供应链|技术|工程))"
+    r"[】\]）)]?\s*[:：]?\s*(?:[(（]\s*\d+\s*人?\s*[)）])?\s*$"
+)
+_INLINE_DEPT_LIST_RE = re.compile(
+    r"^(?:[#]{1,4}\s*|[-*•]\s*|[【\[])?"
+    r"([^:：,，\t|]{2,18}?)[】\]]?\s*[:：]\s*(.+)$"
+)
+_TITLE_NOISE_RE = re.compile(
+    r"(?:年会|抽奖|花名册|员工名单|人员名单|参会名单|签到表|总计|合计|共\s*\d+\s*人|备注|说明|日期|制表|file://|https?://)",
+    re.I,
+)
+_ROW_FOOTER_NOISE_RE = re.compile(
+    r"^(?:file://|https?://|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d{1,3}\s*/\s*\d{1,3}$|第\s*\d+\s*页)",
+    re.I,
+)
+
+
+def _strip_bullet(line: str) -> str:
+    s = line.strip()
+    s = re.sub(r"^(?:[-*•·▪▫●○◆◇▶►]\s+|\(?\d{1,4}\)?[、.．)）]\s*|[（(]\d{1,4}[)）]\s*)", "", s)
+    return s.strip()
+
+
+def _classify_free_tokens(tokens: list[str], default_dept: str) -> tuple[str, str, str, str]:
+    """Infer (id, name, dept, tenure) from 1-4 free-form tokens on a roster line."""
+    emp_id = ""
+    tenure = ""
+    dept = ""
+    rest: list[str] = []
+
+    for tok in tokens:
+        t = tok.strip()
+        if not t:
+            continue
+        if not emp_id and _EMP_ID_RE.match(t):
+            emp_id = t
+        elif not tenure and _TENURE_RE.match(t):
+            tenure = t
+        else:
+            rest.append(t)
+
+    if len(rest) == 1:
+        name = rest[0]
+        dept = default_dept
+    elif len(rest) >= 2:
+        dept_idx = -1
+        for i, item in enumerate(rest):
+            if _DEPT_HINT_RE.search(item):
+                dept_idx = i
+                break
+        if dept_idx >= 0:
+            dept = rest[dept_idx]
+            others = [x for i, x in enumerate(rest) if i != dept_idx]
+            name = others[0] if others else rest[0]
+        else:
+            name = rest[0]
+            dept = rest[1]
+    else:
+        return ("", "", "", "")
+
+    return (emp_id, name, dept or default_dept, tenure)
+
+
+def _parse_text_to_rows(text: str) -> list[list[str]]:
+    """Parse structured or semi-structured text (TXT/MD/Word paragraphs/PDF text) into table rows."""
+    raw_lines = [ln.replace("\u00a0", " ").replace("\u3000", " ").strip() for ln in text.splitlines()]
+    lines = [ln for ln in raw_lines if ln]
+    if not lines:
+        return []
+
+    # 1. Markdown pipe table
+    pipe_lines = [ln for ln in lines if ln.count("|") >= 2]
+    if len(pipe_lines) >= 2 and len(pipe_lines) >= len(lines) * 0.45:
+        rows: list[list[str]] = []
+        for ln in pipe_lines:
+            if re.match(r"^\|?[\s:\-|]+\|?$", ln):
+                continue
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if any(cells):
+                rows.append(cells)
+        if len(rows) >= 2:
+            return rows
+
+    # 2. Delimited tabular lines (tab / comma / Chinese comma / semicolon)
+    for delim in ("\t", ",", ";", "，"):
+        hit_counts = [ln.count(delim) for ln in lines[:40]]
+        multi = [c for c in hit_counts if c >= 1]
+        if len(multi) >= max(2, int(len(hit_counts) * 0.6)):
+            # Avoid misclassifying "部门：张三，李四，王五" as CSV rows
+            if delim in (",", "，") and any(_INLINE_DEPT_LIST_RE.match(ln) for ln in lines[:10]):
+                continue
+            if delim in (",", "\t", ";"):
+                parsed = [
+                    [c.strip() for c in row]
+                    for row in csv.reader(io.StringIO("\n".join(lines)), delimiter=delim)
+                    if any(c.strip() for c in row)
+                ]
+            else:
+                parsed = [[c.strip() for c in ln.split(delim)] for ln in lines]
+            if len(parsed) >= 2 and max(len(r) for r in parsed) >= 2:
+                # Verify first 20 rows contain header OR consistent column width
+                head_found = any(_detect_columns(r)["name"] >= 0 for r in parsed[:10])
+                col_widths = [len(r) for r in parsed[:30]]
+                consistent = max(col_widths) <= 12 and (sum(1 for w in col_widths if w == col_widths[0]) >= len(col_widths) * 0.6)
+                if head_found or consistent:
+                    return parsed
+
+    # 3. Whitespace-aligned table (e.g. pdftotext -layout or TXT columns separated by 2+ spaces or clean spaces)
+    ws_rows: list[list[str]] = []
+    for ln in lines:
+        compact_ln = re.sub(r"\s+", "", ln)
+        if _ROW_FOOTER_NOISE_RE.search(compact_ln) or "file://" in compact_ln or "http://" in compact_ln or "https://" in compact_ln:
+            continue
+        parts = [p.strip() for p in re.split(r"\s{2,}", ln) if p.strip()]
+        if len(parts) == 1:
+            parts = [p.strip() for p in ln.split() if p.strip()]
+        ws_rows.append(parts)
+    for idx, r in enumerate(ws_rows[:12]):
+        if len(r) >= 2 and _detect_columns(r)["name"] >= 0:
+            return ws_rows[idx:]
+
+    # 4. Smart free-text roster parser: supports dept headers, inline "部门：A、B、C",
+    #    numbered/bulleted lists, "张三（研发部）", "张三 - 研发部", or 1 name per line.
+    records: list[list[str]] = []
+    current_dept = ""
+
+    for raw in lines:
+        if re.match(r"^[-=_*─━]{3,}$", raw):
+            continue
+        # Skip page numbers like "- 1 -" or "第 1 页" or "1/3"
+        if re.match(r"^(?:[-—–]\s*\d+\s*[-—–]|第\s*\d+\s*页(?:\s*/\s*共\s*\d+\s*页)?|\d+\s*/\s*\d+)$", raw):
+            continue
+
+        # Inline "研发部：张三、李四、王五"
+        m_inline = _INLINE_DEPT_LIST_RE.match(raw)
+        if m_inline:
+            head_dept = m_inline.group(1).strip()
+            body = m_inline.group(2).strip()
+            if not _TITLE_NOISE_RE.search(head_dept) and re.search(r"[、,，;；/|\s]", body):
+                names = [n.strip() for n in re.split(r"[、,，;；/|]+|\s{2,}|\s+", body) if n.strip()]
+                if len(names) >= 2 and all(len(n) <= 16 for n in names):
+                    for n in names:
+                        m_p = re.match(r"^([^\s(（]+)[(（]([^)）]+)[)）]$", n)
+                        if m_p:
+                            nm, extra = m_p.group(1).strip(), m_p.group(2).strip()
+                            eid = extra if _EMP_ID_RE.match(extra) else ""
+                            records.append([eid, nm, head_dept, ""])
+                        else:
+                            records.append(["", n, head_dept, ""])
+                    continue
+
+        # Standalone department section header like "【研发部】" or "## 市场部" or "一、研发部"
+        m_sec = _SECTION_DEPT_RE.match(raw)
+        if m_sec:
+            cand_dept = m_sec.group(1).strip()
+            if not _TITLE_NOISE_RE.search(cand_dept):
+                current_dept = cand_dept
+                continue
+
+        # Skip obvious document title / footer lines
+        if _TITLE_NOISE_RE.search(raw) and len(raw) >= 6 and not re.search(r"[\t,|]", raw):
+            continue
+
+        clean = _strip_bullet(raw)
+        if not clean:
+            continue
+
+        # Handle "张三（研发部）" / "张三(FZ1001, 研发部)"
+        m_paren = re.match(r"^([^\s(（]{1,20})\s*[(（]([^)）]{1,30})[)）]$", clean)
+        if m_paren:
+            nm = m_paren.group(1).strip()
+            extras = [x.strip() for x in re.split(r"[,，、/\s-]+", m_paren.group(2)) if x.strip()]
+            eid, _, dept, tenure = _classify_free_tokens([nm] + extras, current_dept)
+            if nm:
+                records.append([eid, nm, dept, tenure])
+            continue
+
+        # Handle "张三 - 研发部 - FZ1001" or "张三 / 研发部" or whitespace tokens
+        if re.search(r"\s[-—–/|]\s|[/|]", clean):
+            toks = [t.strip() for t in re.split(r"\s*[-—–/|]\s*", clean) if t.strip()]
+        else:
+            toks = [t.strip() for t in re.split(r"[\t,，;；]+|\s+", clean) if t.strip()]
+
+        if not toks:
+            continue
+        # If line has many Chinese names separated by 、 (e.g. "张三、李四、王五")
+        if len(toks) == 1 and "、" in toks[0]:
+            for nm in [x.strip() for x in toks[0].split("、") if x.strip()]:
+                if len(nm) <= 20:
+                    records.append(["", nm, current_dept, ""])
+            continue
+
+        eid, nm, dept, tenure = _classify_free_tokens(toks, current_dept)
+        if nm:
+            records.append([eid, nm, dept, tenure])
+
+    if not records:
+        return []
+    return [["工号", "姓名", "部门", "司龄"]] + records
+
+
+def _read_docx_rows(path: Path) -> list[list[str]]:
+    """Read tables or paragraph lists from a .docx Word file using pure Python stdlib."""
+    with zipfile.ZipFile(path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("Word 文档中未找到 word/document.xml，请确认是有效的 .docx 文件")
+        root = ET.fromstring(zf.read("word/document.xml"))
+
+    def _el_text(el: ET.Element) -> str:
+        parts: list[str] = []
+        for node in el.iter():
+            tag = node.tag.rsplit("}", 1)[-1]
+            if tag == "t" and node.text:
+                parts.append(node.text)
+            elif tag == "tab":
+                parts.append("\t")
+            elif tag == "br":
+                parts.append(" ")
+        return "".join(parts).strip()
+
+    # 1. Extract all Word tables first
+    table_rows: list[list[str]] = []
+    for tbl in root.iter():
+        if tbl.tag.rsplit("}", 1)[-1] != "tbl":
+            continue
+        cur_rows: list[list[str]] = []
+        for tr in tbl:
+            if tr.tag.rsplit("}", 1)[-1] != "tr":
+                continue
+            cells: list[str] = []
+            for tc in tr:
+                if tc.tag.rsplit("}", 1)[-1] != "tc":
+                    continue
+                p_texts = [
+                    _el_text(p)
+                    for p in tc
+                    if p.tag.rsplit("}", 1)[-1] == "p"
+                ]
+                cell_val = " ".join(t for t in p_texts if t).strip()
+                cells.append(cell_val)
+            if any(cells):
+                cur_rows.append(cells)
+        if cur_rows:
+            # Skip duplicate header when Word splits a table across pages
+            if table_rows and cur_rows[0] == table_rows[0]:
+                table_rows.extend(cur_rows[1:])
+            else:
+                table_rows.extend(cur_rows)
+
+    if len(table_rows) >= 2:
+        return table_rows
+
+    # 2. Fallback: extract all paragraphs from body and parse as free-text roster
+    body = None
+    for ch in root:
+        if ch.tag.rsplit("}", 1)[-1] == "body":
+            body = ch
+            break
+    para_lines: list[str] = []
+    target_root = body if body is not None else root
+    for el in target_root.iter():
+        if el.tag.rsplit("}", 1)[-1] == "p":
+            txt = _el_text(el)
+            if txt:
+                para_lines.append(txt)
+    return _parse_text_to_rows("\n".join(para_lines))
+
+
+def _decode_pdf_hex_string(hex_str: str, cmap: dict[str, str]) -> str:
+    clean = re.sub(r"\s+", "", hex_str)
+    if len(clean) % 2 == 1:
+        clean += "0"
+    if not clean:
+        return ""
+    if cmap:
+        # Try 4-hex-digit (2-byte CID) then 2-hex-digit lookup
+        out: list[str] = []
+        i = 0
+        while i < len(clean):
+            k4 = clean[i:i + 4].upper()
+            k2 = clean[i:i + 2].upper()
+            if len(k4) == 4 and k4 in cmap:
+                out.append(cmap[k4])
+                i += 4
+            elif len(k2) == 2 and k2 in cmap:
+                out.append(cmap[k2])
+                i += 2
+            else:
+                i += 2
+        if out:
+            return "".join(out)
+    raw = bytes.fromhex(clean)
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="ignore")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin1", errors="ignore")
+
+
+def _parse_tounicode_cmap(data: bytes) -> dict[str, str]:
+    text = data.decode("latin1", errors="ignore")
+    cmap: dict[str, str] = {}
+    for m in re.finditer(r"beginbfchar(.*?)endbfchar", text, re.S):
+        for pair in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", m.group(1)):
+            src = pair.group(1).upper()
+            dst_hex = pair.group(2)
+            try:
+                cmap[src] = bytes.fromhex(dst_hex).decode("utf-16-be", errors="ignore")
+            except Exception:
+                pass
+    for m in re.finditer(r"beginbfrange(.*?)endbfrange", text, re.S):
+        for rng in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", m.group(1)):
+            s_int = int(rng.group(1), 16)
+            e_int = int(rng.group(2), 16)
+            d_int = int(rng.group(3), 16)
+            width = len(rng.group(1))
+            dst_w = max(4, len(rng.group(3)))
+            if e_int - s_int > 4096:
+                continue
+            for code in range(s_int, e_int + 1):
+                src = f"{code:0{width}X}"
+                dst_hex = f"{(d_int + (code - s_int)):0{dst_w}X}"
+                try:
+                    cmap[src] = bytes.fromhex(dst_hex).decode("utf-16-be", errors="ignore")
+                except Exception:
+                    pass
+    return cmap
+
+
+def _extract_pdf_text_stdlib(path: Path) -> str:
+    """Zero-dependency stdlib PDF text extractor (per-font ToUnicode CMap + Y-grouped Tj/TJ)."""
+    raw = path.read_bytes()
+
+    # 1. Index PDF indirect objects so each font (/F4, /F5, ...) gets its own ToUnicode CMap
+    obj_raw: dict[int, bytes] = {}
+    obj_stream: dict[int, bytes] = {}
+    for m in re.finditer(rb"(\d+)\s+\d+\s+obj\b(.*?)endobj", raw, re.S):
+        oid = int(m.group(1))
+        body = m.group(2)
+        obj_raw[oid] = body
+        sm = re.search(rb"stream\r?\n(.*?)\r?\nendstream", body, re.S)
+        if sm:
+            chunk = sm.group(1)
+            try:
+                obj_stream[oid] = zlib.decompress(chunk)
+            except Exception:
+                try:
+                    obj_stream[oid] = zlib.decompress(chunk, -zlib.MAX_WBITS)
+                except Exception:
+                    obj_stream[oid] = chunk
+
+    cmaps_by_obj: dict[int, dict[str, str]] = {}
+    merged_cmap: dict[str, str] = {}
+    for oid, st in obj_stream.items():
+        if b"beginbfchar" in st or b"beginbfrange" in st:
+            cm = _parse_tounicode_cmap(st)
+            cmaps_by_obj[oid] = cm
+            merged_cmap.update(cm)
+
+    font_cmaps: dict[str, dict[str, str]] = {}
+    # Resolve /Font << /F4 12 0 R ... >> -> font obj -> /ToUnicode 18 0 R
+    for body in obj_raw.values():
+        if b"/Font" not in body:
+            continue
+        for fm in re.finditer(rb"/(F[A-Za-z0-9_]+)\s+(\d+)\s+\d+\s+R", body):
+            fname = "/" + fm.group(1).decode("latin1")
+            foid = int(fm.group(2))
+            fbody = obj_raw.get(foid, b"")
+            tm = re.search(rb"/ToUnicode\s+(\d+)\s+\d+\s+R", fbody)
+            if tm:
+                tu_oid = int(tm.group(1))
+                if tu_oid in cmaps_by_obj:
+                    font_cmaps[fname] = cmaps_by_obj[tu_oid]
+
+    tok_re = re.compile(
+        r"/(F[A-Za-z0-9_]+)\s+-?\d+(?:\.\d+)?\s+Tf"
+        r"|\[((?:[^\[\]]|\([^\)]*\))*)\]\s*TJ"
+        r"|\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj"
+        r"|<([0-9A-Fa-f\s]+)>\s*Tj"
+        r"|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm"
+        r"|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+T[dD]"
+        r"|\b(T\*|BT|ET)\b"
+    )
+
+    lines: list[str] = []
+    for st in obj_stream.values():
+        if b"BT" not in st or (b"Tj" not in st and b"TJ" not in st):
+            continue
+        s = st.decode("latin1", errors="ignore")
+        y_buckets: dict[int, list[tuple[float, str]]] = {}
+        cur_x, cur_y = 0.0, 0.0
+        cur_font = ""
+        for tok in tok_re.finditer(s):
+            active_cmap = font_cmaps.get(cur_font, merged_cmap)
+            if tok.group(1) is not None:
+                cur_font = "/" + tok.group(1)
+            elif tok.group(2) is not None:
+                parts: list[str] = []
+                for item in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]+)>|(-?\d+(?:\.\d+)?)", tok.group(2)):
+                    if item.group(1) is not None:
+                        parts.append(re.sub(r"\\([()\\])", r"\1", item.group(1)))
+                    elif item.group(2) is not None:
+                        parts.append(_decode_pdf_hex_string(item.group(2), active_cmap))
+                    elif item.group(3) is not None:
+                        try:
+                            if float(item.group(3)) < -180:
+                                parts.append(" ")
+                        except ValueError:
+                            pass
+                txt = "".join(parts).strip()
+                if txt:
+                    y_buckets.setdefault(int(round(cur_y / 3.0)), []).append((cur_x, txt))
+            elif tok.group(3) is not None:
+                txt = re.sub(r"\\([()\\])", r"\1", tok.group(3)).strip()
+                if txt:
+                    y_buckets.setdefault(int(round(cur_y / 3.0)), []).append((cur_x, txt))
+            elif tok.group(4) is not None:
+                txt = _decode_pdf_hex_string(tok.group(4), active_cmap).strip()
+                if txt:
+                    y_buckets.setdefault(int(round(cur_y / 3.0)), []).append((cur_x, txt))
+            elif tok.group(9) is not None:
+                cur_x = float(tok.group(9))
+                cur_y = float(tok.group(10))
+            elif tok.group(11) is not None:
+                cur_x += float(tok.group(11))
+                cur_y += float(tok.group(12))
+            elif tok.group(13) == "T*":
+                cur_y -= 12.0
+            elif tok.group(13) == "BT":
+                cur_x, cur_y = 0.0, 0.0
+
+        sorted_ys = sorted(y_buckets.keys(), reverse=True)
+        page_lines: list[str] = []
+        for yk in sorted_ys:
+            items = sorted(y_buckets[yk], key=lambda pair: pair[0])
+            row_txt = "  ".join(t for _, t in items if t).strip()
+            if row_txt:
+                page_lines.append(row_txt)
+        if page_lines and len(page_lines) >= 3:
+            head_top = any(_detect_columns(re.split(r"\s{2,}", ln))["name"] >= 0 for ln in page_lines[:5])
+            head_bot = any(_detect_columns(re.split(r"\s{2,}", ln))["name"] >= 0 for ln in page_lines[-5:])
+            if head_bot and not head_top:
+                page_lines.reverse()
+        lines.extend(page_lines)
+    return "\n".join(lines)
+
+
+def _read_pdf_rows(path: Path, force_stdlib: bool = False) -> tuple[list[list[str]], str]:
+    """Extract table/text rows from a PDF using best available backend, with pure-stdlib fallback."""
+    if not force_stdlib:
+        # Tier 1: pdfplumber (tables + text)
+        try:
+            import pdfplumber  # type: ignore
+
+            table_rows: list[list[str]] = []
+            text_parts: list[str] = []
+            with pdfplumber.open(str(path)) as pdf:
+                for page in pdf.pages:
+                    for tbl in page.extract_tables() or []:
+                        for r in tbl:
+                            cleaned = [(c or "").replace("\n", " ").strip() for c in r]
+                            if any(cleaned):
+                                table_rows.append(cleaned)
+                    t = page.extract_text() or ""
+                    if t.strip():
+                        text_parts.append(t)
+            if len(table_rows) >= 2:
+                return table_rows, "pdfplumber_tables"
+            if text_parts:
+                return _parse_text_to_rows("\n".join(text_parts)), "pdfplumber_text"
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+        # Tier 2: PyMuPDF (fitz)
+        try:
+            import fitz  # type: ignore
+
+            text_parts = []
+            with fitz.open(str(path)) as doc:
+                for page in doc:
+                    # Group words by vertical line (y coordinate) so table columns stay on one row
+                    words = page.get_text("words")
+                    if words:
+                        words.sort(key=lambda w: (round(w[1] / 4.0), w[0]))
+                        cur_y = None
+                        cur_row: list[str] = []
+                        prev_x1 = None
+                        for x0, y0, x1, y1, wtxt, *_ in words:
+                            if cur_y is None or abs(y0 - cur_y) > 4.5:
+                                if cur_row:
+                                    text_parts.append("".join(cur_row).strip())
+                                cur_y = y0
+                                cur_row = [wtxt]
+                            else:
+                                gap = x0 - (prev_x1 or x0)
+                                cur_row.append(("  " if gap > 8 else " ") + wtxt)
+                            prev_x1 = x1
+                        if cur_row:
+                            text_parts.append("".join(cur_row).strip())
+                    else:
+                        t = page.get_text("text") or ""
+                        if t.strip():
+                            text_parts.append(t)
+            if text_parts:
+                rows = _parse_text_to_rows("\n".join(text_parts))
+                if rows:
+                    return rows, "pymupdf"
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+        # Tier 3: pypdf / PyPDF2
+        for mod_name in ("pypdf", "PyPDF2"):
+            try:
+                mod = __import__(mod_name)
+                reader = mod.PdfReader(str(path))
+                text_parts = [(p.extract_text() or "") for p in reader.pages]
+                joined = "\n".join(t for t in text_parts if t.strip())
+                if joined.strip():
+                    rows = _parse_text_to_rows(joined)
+                    if rows:
+                        return rows, mod_name
+            except ImportError:
+                continue
+            except Exception:
+                continue
+
+        # Tier 4: pdftotext CLI
+        pdftotext_bin = shutil.which("pdftotext")
+        if pdftotext_bin:
+            try:
+                out = subprocess.check_output(
+                    [pdftotext_bin, "-layout", "-enc", "UTF-8", str(path), "-"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                ).decode("utf-8", errors="ignore")
+                if out.strip():
+                    rows = _parse_text_to_rows(out)
+                    if rows:
+                        return rows, "pdftotext"
+            except Exception:
+                pass
+
+    # Tier 5: Pure Python stdlib fallback
+    txt = _extract_pdf_text_stdlib(path)
+    if txt.strip():
+        return _parse_text_to_rows(txt), "stdlib_pdf"
+    return [], "none"
 
 
 def _normalize_header(h: str) -> str:
@@ -199,35 +762,103 @@ def _detect_columns(headers: list[str]) -> dict[str, int]:
     return mapping
 
 
+def _infer_headerless_rows(rows: list[list[str]]) -> tuple[list[str], dict[str, int], list[list[str]]]:
+    """Handle headerless single-column or multi-column tables gracefully."""
+    max_cols = max(len(r) for r in rows)
+    if max_cols == 1:
+        synthesized = []
+        for r in rows:
+            txt = r[0].strip()
+            if txt:
+                synthesized.extend(_parse_text_to_rows(txt)[1:] if len(_parse_text_to_rows(txt)) >= 2 else [["", txt, "", ""]])
+        headers = ["工号", "姓名", "部门", "司龄"]
+        return headers, {"id": 0, "name": 1, "dept": 2, "tenure": 3}, synthesized
+
+    synthesized = []
+    for r in rows:
+        toks = [c.strip() for c in r if c.strip()]
+        if not toks:
+            continue
+        eid, nm, dept, tenure = _classify_free_tokens(toks, "")
+        if nm:
+            synthesized.append([eid, nm, dept, tenure])
+    headers = ["工号", "姓名", "部门", "司龄"]
+    return headers, {"id": 0, "name": 1, "dept": 2, "tenure": 3}, synthesized
+
+
 def parse_roster_file(path: Path) -> dict:
     if not path.exists():
         raise FileNotFoundError(f"未找到名单文件：{path}")
     ext = path.suffix.lower()
+    parser_backend = ext.lstrip(".")
     if ext == ".xlsx":
         rows = _read_xlsx_rows(path)
-    elif ext in (".csv", ".tsv", ".txt"):
+    elif ext in (".csv", ".tsv"):
         rows = _read_csv_rows(path)
+    elif ext in (".txt", ".md"):
+        rows = _parse_text_to_rows(_decode_bytes(path.read_bytes()))
+    elif ext == ".docx":
+        rows = _read_docx_rows(path)
+    elif ext == ".pdf":
+        rows, pdf_backend = _read_pdf_rows(path)
+        parser_backend = f"pdf:{pdf_backend}"
+        if not rows:
+            return {
+                "ok": False,
+                "needs_ocr": True,
+                "error": "该 PDF 未提取到可选中文字（可能是扫描图片版 PDF）。请先让 AI 识别图片内容导出为 .txt 或 .csv 名单，或转成可编辑 Word/Excel 后重试。",
+                "source_file": str(path),
+                "source_name": path.name,
+                "parser_backend": parser_backend,
+            }
+    elif ext in (".xls", ".doc"):
+        raise ValueError(f"暂不支持旧版二进制格式 {ext}，请在 Office/WPS 中「另存为」.xlsx / .docx / .pdf 或 .txt 后使用")
     else:
-        raise ValueError(f"暂不支持的文件格式：{ext}（请使用 .xlsx 或 .csv）")
+        raise ValueError(
+            f"暂不支持的文件格式：{ext}（当前支持 .xlsx / .csv / .tsv / .docx / .pdf / .txt / .md）"
+        )
 
     non_empty = [r for r in rows if any(c.strip() for c in r)]
-    if len(non_empty) < 2:
-        raise ValueError("名单文件至少需要包含 1 行表头和 1 行员工数据")
-
-    headers = non_empty[0]
-    mapping = _detect_columns(headers)
-    if mapping["name"] < 0:
+    if not non_empty:
         return {
             "ok": False,
-            "error": "未自动识别到「姓名」列，请检查表头并确认姓名列名称。",
+            "error": "名单文件为空或未解析到有效人员行。",
+            "headers": [],
+            "source_file": str(path),
+            "source_name": path.name,
+            "parser_backend": parser_backend,
+        }
+
+    # Scan first 10 rows for a recognizable header row (handles title banners in Excel/Word/PDF)
+    header_idx = -1
+    mapping = {"name": -1, "id": -1, "dept": -1, "tenure": -1}
+    for i, cand in enumerate(non_empty[:10]):
+        m = _detect_columns(cand)
+        if m["name"] >= 0:
+            header_idx = i
+            mapping = m
+            break
+
+    if header_idx >= 0:
+        headers = non_empty[header_idx]
+        data_rows = non_empty[header_idx + 1:]
+    else:
+        headers, mapping, data_rows = _infer_headerless_rows(non_empty)
+
+    if mapping["name"] < 0 or not data_rows:
+        return {
+            "ok": False,
+            "error": "未自动识别到「姓名」列或有效人员行，请检查文件内容。",
             "headers": headers,
             "source_file": str(path),
+            "source_name": path.name,
+            "parser_backend": parser_backend,
         }
 
     employees = []
     seen_ids: set[str] = set()
     stats = {
-        "total_rows": len(non_empty) - 1,
+        "total_rows": len(data_rows),
         "valid": 0,
         "skipped_empty": 0,
         "duplicate_ids": 0,
@@ -242,7 +873,7 @@ def parse_roster_file(path: Path) -> dict:
             return ""
         return row[idx].strip()
 
-    for row in non_empty[1:]:
+    for row in data_rows:
         name = cell(row, mapping["name"])
         if not name:
             stats["skipped_empty"] += 1
@@ -287,6 +918,7 @@ def parse_roster_file(path: Path) -> dict:
         "error": "" if stats["valid"] > 0 else "没有解析到有效员工行",
         "source_file": str(path),
         "source_name": path.name,
+        "parser_backend": parser_backend,
         "headers": headers,
         "mapping": {k: (headers[v] if v >= 0 else None) for k, v in mapping.items()},
         "stats": stats,
@@ -444,7 +1076,7 @@ def write_quickstart_txt(out_dir: Path, cfg: dict, roster_count: int) -> None:
    - M：静音 / 开启本地合成音效
 
 4. 现场突发应急操作
-   - 临时换名单：把最新 .xlsx 或 .csv 文件直接拖进网页窗口，预览核对后点「确认换池」。
+   - 临时换名单：把最新 .xlsx / .csv / .docx / .txt / .md / .pdf 名单文件直接拖进网页窗口，预览核对后点「确认换池」。
    - 中奖人不在场：点右下「中奖名单」抽屉，在对应条目点「标记缺席并补抽 1 人」。
    - 老板临时加奖：点底部「临时加奖」，填奖名与人数 3 秒直接开抽。
    - 彩排清零：正式开场前，在「中奖名单」抽屉左下点「重置进度」清空彩排记录（名单保留）。
@@ -517,6 +1149,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "ok": len(missing) == 0,
         "python_version": sys.version.split()[0],
         "external_dependencies": "none (pure Python stdlib)",
+        "supported_roster_formats": [".xlsx", ".csv", ".tsv", ".docx", ".pdf", ".txt", ".md"],
         "skill_dir": str(SKILL_DIR),
         "engine_dir": str(ENGINE_DIR),
         "sample_roster_exists": SAMPLE_XLSX.exists(),
