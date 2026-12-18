@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>2027 公司年会抽奖大屏</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body data-theme="red">
+  <div id="app">
+    <div id="stage">
+      <canvas id="stage-canvas"></canvas>
+      <canvas id="confetti-canvas"></canvas>
+    </div>
+
+    <!-- 舞台顶栏 -->
+    <header id="top-bar">
+      <div class="brand">
+        <div class="brand-star">✦</div>
+        <div class="brand-text">
+          <h1 id="event-title">2027 公司年会抽奖</h1>
+          <div class="brand-sub" id="roster-meta">正在载入名单…</div>
+        </div>
+      </div>
+      <div id="prize-status">
+        <div class="status-main">
+          <span id="status-prize-name">三等奖</span>
+          <span class="status-dot">·</span>
+          <span id="status-prize-count">10 名</span>
+          <span id="status-state" class="status-chip">待抽</span>
+        </div>
+        <div class="status-winners" id="status-winners"></div>
+      </div>
+      <div class="top-right">
+        <div id="top-en-sub">2027 · ANNUAL CEREMONY</div>
+        <div id="top-cn-sub">荣耀之夜 · 幸运加冕</div>
+      </div>
+    </header>
+
+    <!-- 右侧中奖名单抽屉 -->
+    <aside id="drawer" class="drawer" aria-hidden="true">
+      <div class="drawer-head">
+        <h2>中奖名单</h2>
+        <button class="icon-btn" id="btn-drawer-close" type="button" aria-label="关闭中奖名单">×</button>
+      </div>
+      <div class="drawer-summary" id="drawer-summary">尚无中奖记录</div>
+      <div class="drawer-list" id="drawer-list"></div>
+      <div class="drawer-foot">
+        <button class="btn" id="btn-drawer-csv" type="button">导出中奖 CSV</button>
+        <button class="btn ghost" id="btn-reset-progress" type="button">重置进度</button>
+      </div>
+    </aside>
+
+    <!-- 底部毛玻璃控制栏 -->
+    <section id="control-bar">
+      <div class="prize-strip" id="prize-strip"></div>
+      <div class="ctrl-row">
+        <button class="btn primary" id="btn-draw" type="button">开始抽奖 <kbd>Space</kbd></button>
+        <div class="seg" id="formation-group">
+          <button class="btn" id="btn-formation-hero" type="button" data-formation="2027">2027 <kbd>1</kbd></button>
+          <button class="btn" type="button" data-formation="sphere">星云球 <kbd>2</kbd></button>
+          <button class="btn" type="button" data-formation="helix">双螺旋 <kbd>3</kbd></button>
+          <button class="btn" type="button" data-formation="ring">荣誉环 <kbd>4</kbd></button>
+        </div>
+        <button class="btn" id="btn-theme" type="button">切换主题 <kbd>T</kbd></button>
+        <button class="btn" id="btn-fullscreen" type="button">全屏 <kbd>F</kbd></button>
+        <button class="btn" id="btn-mute" type="button">静音 <kbd>M</kbd></button>
+        <button class="btn" id="btn-drawer" type="button">中奖名单</button>
+        <button class="btn" id="btn-import" type="button">导入名单</button>
+        <button class="btn" id="btn-temp" type="button">临时加奖</button>
+        <button class="btn" id="btn-csv" type="button">导出 CSV</button>
+        <button class="btn" id="btn-poster" type="button">电子喜报</button>
+        <span class="ctrl-hint">H 纯净模式 · 空格抽奖 · 1-4 阵型 · T 主题 · F 全屏 · M 静音</span>
+      </div>
+    </section>
+
+    <!-- 全屏拖放遮罩 -->
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <div class="drop-box">
+        <div class="drop-title">松开鼠标，导入名单</div>
+        <div class="drop-sub">支持 .xlsx / .csv，先预览确认再换池，不会误伤当前记录</div>
+      </div>
+    </div>
+
+    <!-- 导入预览弹窗 -->
+    <div class="modal-layer hidden" id="modal-import" role="dialog" aria-modal="true" aria-labelledby="import-title">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h2 id="import-title">名单导入预览</h2>
+          <button class="icon-btn" type="button" data-close="import" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="form-hint" id="import-source">—</div>
+          <div class="stat-row" id="import-stats"></div>
+          <div class="import-grid">
+            <div class="field">
+              <div class="field-label">列映射（姓名必填；工号为主键，缺省时降级按姓名+部门+司龄去重）</div>
+              <div class="map-grid">
+                <label class="field">
+                  <span class="field-label">姓名列</span>
+                  <select class="select" id="map-name"></select>
+                </label>
+                <label class="field">
+                  <span class="field-label">工号列</span>
+                  <select class="select" id="map-id"></select>
+                </label>
+                <label class="field">
+                  <span class="field-label">部门列</span>
+                  <select class="select" id="map-dept"></select>
+                </label>
+                <label class="field">
+                  <span class="field-label">司龄列</span>
+                  <select class="select" id="map-tenure"></select>
+                </label>
+              </div>
+              <div class="form-error" id="import-error"></div>
+              <ul class="notice-list" id="import-messages"></ul>
+            </div>
+            <div class="field">
+              <div class="field-label">部门分布</div>
+              <div class="dist-list" id="import-dist"></div>
+              <div class="field-label" style="margin-top:8px">换池方式</div>
+              <div class="mode-list">
+                <label class="mode-item">
+                  <input type="radio" name="import-mode" value="preserve" checked>
+                  <span>保留中奖记录
+                    <small>按工号/主键继承，原中奖者继续算已中奖，不重复抽取</small>
+                  </span>
+                </label>
+                <label class="mode-item">
+                  <input type="radio" name="import-mode" value="new">
+                  <span>开启新场次
+                    <small>清空全部中奖 / 作废 / 补抽记录并重置奖项进度，保留主题与声音设置</small>
+                  </span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" type="button" data-close="import">取消</button>
+          <button class="btn primary" id="btn-import-confirm" type="button">确认换池</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 老板临时加奖弹窗 -->
+    <div class="modal-layer hidden" id="modal-temp" role="dialog" aria-modal="true" aria-labelledby="temp-title">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="temp-title">临时加奖</h2>
+          <button class="icon-btn" type="button" data-close="temp" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="temp-name">奖项名称</label>
+            <input class="input" id="temp-name" type="text" maxlength="20" value="特别奖" placeholder="如：特别奖 / 幸运奖" autocomplete="off">
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="temp-count">中奖人数</label>
+              <input class="input" id="temp-count" type="number" min="1" max="20" value="1" step="1">
+            </div>
+            <div class="field">
+              <label for="temp-reveal">揭晓规格</label>
+              <select class="select" id="temp-reveal">
+                <option value="matrix">阶梯矩阵（1–20 人）</option>
+                <option value="blindbox">盲盒翻转（1–5 人）</option>
+                <option value="spotlight">聚光王冠（仅 1 人）</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-hint" id="temp-hint"></div>
+          <div class="form-error" id="temp-error"></div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" type="button" data-close="temp">取消</button>
+          <button class="btn primary" id="btn-temp-confirm" type="button">确认加奖</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 电子喜报预览弹窗 -->
+    <div class="modal-layer hidden" id="modal-poster" role="dialog" aria-modal="true" aria-labelledby="poster-title">
+      <div class="modal-card wide">
+        <div class="modal-head">
+          <h2 id="poster-title">特等奖电子喜报</h2>
+          <button class="icon-btn" type="button" data-close="poster" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div class="poster-layout">
+            <div class="poster-frame">
+              <img id="poster-preview" alt="电子喜报预览">
+            </div>
+            <div class="poster-side">
+              <div class="field" id="poster-cand-field">
+                <div class="field-label">喜报对象（默认最高奖项有效中奖人）</div>
+                <div class="cand-list" id="poster-candidates"></div>
+              </div>
+              <div class="poster-meta" id="poster-meta">—</div>
+              <div class="form-hint">1600×2400 竖版 PNG，按当前主题生成，全部本地 Canvas 绘制，可离线保存与转发。</div>
+              <div class="form-hint" id="poster-filename"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" type="button" data-close="poster">关闭</button>
+          <button class="btn primary" id="btn-poster-download" type="button">下载喜报 PNG</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 通用确认弹窗 -->
+    <div class="modal-layer hidden" id="modal-confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="modal-card" style="width:min(460px,100%)">
+        <div class="modal-head">
+          <h2 id="confirm-title">请确认</h2>
+          <button class="icon-btn" type="button" id="btn-confirm-x" aria-label="关闭">×</button>
+        </div>
+        <div class="modal-body">
+          <div id="confirm-message" style="white-space:pre-wrap"></div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn ghost" type="button" id="btn-confirm-cancel">取消</button>
+          <button class="btn primary" type="button" id="btn-confirm-ok">确认</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast-wrap"></div>
+    <input type="file" id="file-input" accept=".xlsx,.csv" style="display:none">
+  </div>
+
+  <!-- 纯本地经典脚本，按依赖顺序引入，断网双击 index.html 直接运行 -->
+  <script src="lib/three.min.js"></script>
+  <script src="data/config.js"></script>
+  <script src="data/sample-roster.js"></script>
+  <script src="js/utils.js"></script>
+  <script src="js/roster.js"></script>
+  <script src="js/store.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/fx.js"></script>
+  <script src="js/confetti.js"></script>
+  <script src="js/exporter.js"></script>
+  <script src="js/stage3d.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
